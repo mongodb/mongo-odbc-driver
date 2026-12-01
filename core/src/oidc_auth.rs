@@ -64,6 +64,15 @@ pub(crate) fn human_callback_for(identity: &OidcIdentity) -> Callback {
         .clone()
 }
 
+/// Stops sharing `identity`'s login, so its next Client logs in again. Clients already using the
+/// login keep it.
+pub(crate) fn forget_login(identity: &OidcIdentity) {
+    LOGINS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(identity);
+}
+
 #[derive(Debug)]
 pub enum Error {
     ClientBuild(reqwest::Error),
@@ -574,6 +583,16 @@ mod tests {
         assert_ne!(base, identity(&["srv:a.example.com"], Some("u")));
         assert_ne!(base, identity(&["a.example.com:27017"], Some("v")));
         assert_ne!(base, identity(&["a.example.com:27017"], None));
+    }
+
+    #[test]
+    fn forget_login_stops_sharing_a_login() {
+        let id = identity(&["forget.example.com:27017"], Some("u"));
+        let logins = || LOGINS.lock().unwrap().contains_key(&id);
+        human_callback_for(&id);
+        assert!(logins());
+        forget_login(&id);
+        assert!(!logins());
     }
 
     #[tokio::test]
