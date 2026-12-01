@@ -162,7 +162,9 @@ impl MongoConnection {
     ///
     /// This doesn't use Client::shutdown(): for a mongodb+srv:// URI it waits for the SRV
     /// polling task to wake from its sleep (the record's TTL, at least 60s), which would hang
-    /// SQLDisconnect.
+    /// SQLDisconnect. See RUST-2562.
+    // TODO RUST-2562: once that's fixed, call Client::shutdown() with a timeout before dropping,
+    // so the server gets endSessions and killCursors.
     pub fn shutdown(self) -> Result<()> {
         drop(self);
         Ok(())
