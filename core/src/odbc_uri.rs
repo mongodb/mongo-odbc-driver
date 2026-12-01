@@ -1,4 +1,5 @@
 use crate::err::{Error, Result};
+use crate::oidc_auth::OidcIdentity;
 use bson::Bson;
 use constants::{DEFAULT_APP_NAME, DRIVER_SHORT_NAME};
 use lazy_static::lazy_static;
@@ -6,8 +7,8 @@ use mongodb::{
     bson::UuidRepresentation,
     error::ErrorKind,
     options::{
-        AuthMechanism, ClientOptions, ConnectionString, Credential, DriverInfo, ResolverConfig,
-        ServerAddress,
+        AuthMechanism, ClientOptions, ConnectionString, Credential, DriverInfo, HostInfo,
+        ResolverConfig, ServerAddress,
     },
 };
 use once_cell::sync::OnceCell;
@@ -325,11 +326,13 @@ impl ODBCUri {
     // Helper to finalize and adjust ClientOptions
     // Takes in a ClientOptions mutable reference, applies server/source overrides,
     // app name and driver info and adjusts credentials based on the selected auth mechanism.
+    // srv_host is the SRV record the hosts were resolved from, if any.
     fn finalize_client_options(
         &mut self,
         opts: &mut ClientOptions,
         server: Option<&str>,
         source: Option<&str>,
+        srv_host: Option<&str>,
     ) -> Result<()> {
         // Merge or create credentials based on attributes vs URI (non-destructive lookup)
         if let Some(creds) = opts.credential.as_mut() {
@@ -385,11 +388,13 @@ impl ODBCUri {
                 opts.credential.as_mut().unwrap().password = None;
             }
             Some(AuthMechanism::MongoDbOidc) => {
-                use futures::future::FutureExt;
+                // Logins are shared by cluster and user. Key on an SRV record rather than its
+                // hosts, which can differ between lookups.
+                let hosts = match srv_host {
+                    Some(host) => vec![format!("srv:{host}")],
+                    None => opts.hosts.iter().map(ToString::to_string).collect(),
+                };
                 let cred = opts.credential.as_mut().unwrap();
-                cred.oidc_callback = mongodb::options::oidc::Callback::human(move |c| {
-                    async move { crate::oidc_auth::oidc_call_back(c).await }.boxed()
-                });
                 // Unset the password and username if they are empty strings.
                 // This is to accommodate tools like Power BI that require adding empty username and password fields.
                 // Note: OIDC (OpenID Connect) never uses a password.
@@ -398,6 +403,15 @@ impl ODBCUri {
                     .username
                     .as_ref()
                     .and_then(|x| if x.is_empty() { None } else { Some(x.clone()) });
+                cred.oidc_callback = crate::oidc_auth::human_callback_for(&OidcIdentity::new(
+                    hosts,
+                    cred.username.clone(),
+                ));
+                // Clients sharing a login authenticate under the callback's lock. A background
+                // pool fill could hold it on a runtime nobody is driving, blocking the others.
+                if opts.min_pool_size.take().is_some_and(|n| n > 0) {
+                    log::warn!("minPoolSize is ignored for MONGODB-OIDC connections");
+                }
             }
             #[cfg(not(target_os = "windows"))]
             Some(AuthMechanism::Gssapi) => {
@@ -551,12 +565,21 @@ impl ODBCUri {
             .map_err(Error::InvalidClientOptions)?;
 
         // Extract UUID representation from the connection string before finalizing options
-        let uuid_representation = ConnectionString::parse(uri)
-            .map_err(Error::InvalidClientOptions)?
-            .uuid_representation;
+        let conn_str = ConnectionString::parse(uri).map_err(Error::InvalidClientOptions)?;
+        let uuid_representation = conn_str.uuid_representation;
+        // SERVER replaces the hosts an SRV record would resolve to.
+        let srv_host = match conn_str.host_info {
+            HostInfo::DnsRecord(host) if server.is_none() => Some(host),
+            _ => None,
+        };
 
         // Finalize primary client options
-        self.finalize_client_options(&mut client_options, server.as_deref(), source)?;
+        self.finalize_client_options(
+            &mut client_options,
+            server.as_deref(),
+            source,
+            srv_host.as_deref(),
+        )?;
 
         Ok(UserOptions {
             client_options,
@@ -581,7 +604,7 @@ impl ODBCUri {
             Some(Credential::builder().username(user).password(pwd).build());
 
         // Finalize primary client options (server override, app/driver info, mechanism tweaks)
-        self.finalize_client_options(&mut client_options, Some(server.as_str()), None)?;
+        self.finalize_client_options(&mut client_options, Some(server.as_str()), None, None)?;
         Ok(UserOptions {
             client_options,
             uuid_representation: None,
@@ -1109,6 +1132,28 @@ mod unit {
                  URI=mongodb://cluster.example.net/?authMechanism=MONGODB-OIDC&tls=true;\
                  DATABASE=mydb;"
             );
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn oidc_ignores_min_pool_size() {
+            let opts = parse_uri(
+                "DRIVER={MongoDB Atlas SQL ODBC Driver};\
+                 URI=mongodb://cluster.example.net/?authMechanism=MONGODB-OIDC&minPoolSize=5;",
+            )
+            .await
+            .unwrap();
+            assert_eq!(None, opts.client_options.min_pool_size);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn non_oidc_keeps_min_pool_size() {
+            let opts = parse_uri(
+                "DRIVER={MongoDB Atlas SQL ODBC Driver};\
+                 URI=mongodb://cluster.example.net/?minPoolSize=5;USER=user;PWD=pwd;",
+            )
+            .await
+            .unwrap();
+            assert_eq!(Some(5), opts.client_options.min_pool_size);
         }
 
         #[tokio::test(flavor = "current_thread")]

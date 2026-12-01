@@ -1,4 +1,5 @@
-use mongodb::options::oidc::{CallbackContext, IdpServerResponse};
+use futures::future::FutureExt;
+use mongodb::options::oidc::{Callback, CallbackContext, IdpServerResponse};
 use openidconnect::{
     AsyncHttpClient, AuthorizationCode, ClientId, ConfigurationError, CsrfToken, HttpClientError,
     HttpResponse, IssuerUrl, Nonce, OAuth2TokenResponse, PkceCodeChallenge, RedirectUrl,
@@ -8,7 +9,13 @@ use openidconnect::{
 };
 use reqwest::{Client, redirect};
 use rfc8252_http_server::{OidcResponseParams, start};
-use std::{collections::HashSet, future::Future, pin::Pin, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    future::Future,
+    pin::Pin,
+    sync::{LazyLock, PoisonError},
+    time::Instant,
+};
 use tokio::{
     sync::{Mutex, mpsc},
     time::{self, Duration},
@@ -21,6 +28,41 @@ const OPENID_SCOPE: &str = "openid";
 
 // The browser login's redirect listener binds a fixed port, so only one login can run at a time.
 static BROWSER_LOGIN: Mutex<()> = Mutex::const_new(());
+
+// The driver keeps OIDC tokens in the Callback it authenticates with, so every Client for an
+// identity gets a clone of the same Callback. Otherwise each new Client would log in through the
+// browser again.
+static LOGINS: LazyLock<std::sync::Mutex<HashMap<OidcIdentity, Callback>>> =
+    LazyLock::new(Default::default);
+
+/// Who a shared OIDC login belongs to: it's only reused for the same cluster and user.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OidcIdentity {
+    // The cluster's hosts as written in the connection string, or "srv:<host>" for an SRV record,
+    // lowercased. A set, since the same hosts in another order are the same cluster.
+    hosts: BTreeSet<String>,
+    // None when the connection string has no user, like Power BI's empty one.
+    username: Option<String>,
+}
+
+impl OidcIdentity {
+    pub(crate) fn new(hosts: impl IntoIterator<Item = String>, username: Option<String>) -> Self {
+        Self {
+            hosts: hosts.into_iter().map(|h| h.to_lowercase()).collect(),
+            username,
+        }
+    }
+}
+
+/// Returns the human flow callback that every Client for `identity` shares.
+pub(crate) fn human_callback_for(identity: &OidcIdentity) -> Callback {
+    LOGINS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(identity.clone())
+        .or_insert_with(|| Callback::human(|c| async move { oidc_call_back(c).await }.boxed()))
+        .clone()
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -503,6 +545,30 @@ mod tests {
     fn https_auth_url_is_accepted() {
         let u = url::Url::parse("https://example.com/auth").unwrap();
         assert!(validate_auth_url(&u).is_ok());
+    }
+
+    fn identity(hosts: &[&str], username: Option<&str>) -> OidcIdentity {
+        OidcIdentity::new(
+            hosts.iter().map(|h| h.to_string()),
+            username.map(String::from),
+        )
+    }
+
+    #[test]
+    fn identity_ignores_host_order_and_case() {
+        assert_eq!(
+            identity(&["a.example.com:27017", "B.example.com:27017"], Some("u")),
+            identity(&["b.example.com:27017", "A.EXAMPLE.COM:27017"], Some("u")),
+        );
+    }
+
+    #[test]
+    fn identity_differs_by_cluster_and_user() {
+        let base = identity(&["a.example.com:27017"], Some("u"));
+        assert_ne!(base, identity(&["b.example.com:27017"], Some("u")));
+        assert_ne!(base, identity(&["srv:a.example.com"], Some("u")));
+        assert_ne!(base, identity(&["a.example.com:27017"], Some("v")));
+        assert_ne!(base, identity(&["a.example.com:27017"], None));
     }
 
     #[tokio::test]
