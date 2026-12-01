@@ -13,6 +13,7 @@ definitions = { path = "../definitions", default-features = false }
 cstr = { path = "../cstr" }
 constants = { path = "../constants" }
 mongo-odbc-core = { path = "../core" }
+mongodb = { workspace = true }
 shared_sql_utils = { path = "../shared_sql_utils" }
 logger = { workspace = true }
 log = { workspace = true }
