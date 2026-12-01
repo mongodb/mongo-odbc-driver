@@ -1,8 +1,8 @@
 use mongo_odbc_core::{oidc_auth::*, test_config::*};
 use mongodb::options::oidc::{CallbackContext, IdpServerInfo};
 
-// This shows that the oidc_call_back function works. The second call will use the refresh token,
-// which will be obvious in that the web browser only opens once.
+// This shows that oidc_call_back falls back to the browser when the refresh token is bad: the
+// refresh fails, and the web browser opens to log in again.
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let c = CallbackContext::builder()
@@ -20,7 +20,11 @@ async fn main() {
     // Server returned error response: StandardErrorResponse { error: invalid_grant,
     // error_description: Some(\"The refresh token is invalid or expired.\"), error_uri: None }"))
     println!(
-        "This will result in an error: {:?}",
-        oidc_call_back(c).await.unwrap_err().get_custom::<Error>()
+        "Refreshing alone fails: {:?}",
+        do_refresh(c.clone()).await.unwrap_err()
+    );
+    println!(
+        "The callback logs in through the browser instead: {:?}",
+        oidc_call_back(c).await.unwrap()
     );
 }

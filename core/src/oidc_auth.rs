@@ -178,13 +178,16 @@ impl<'c> AsyncHttpClient<'c> for ReqwestAsyncClient {
 pub async fn oidc_call_back(params: CallbackContext) -> mongodb::error::Result<IdpServerResponse> {
     // If there is a refresh token, we refresh, otherwise we do not
     if params.refresh_token.is_some() {
-        Ok(time::timeout(time_left(&params), do_refresh(params))
-            .await
-            .map_err(|_| Error::Timedout)??)
-    } else {
-        // do_auth_flow enforces the timeout itself, so it always stops its redirect listener.
-        Ok(do_auth_flow(params).await?)
+        match time::timeout(time_left(&params), do_refresh(params.clone())).await {
+            Ok(Ok(response)) => return Ok(response),
+            // The refresh token expired or was revoked. The driver would keep sending it and fail
+            // every connection, so log in through the browser with the time that's left.
+            Ok(Err(e)) => log::warn!("OIDC refresh failed, logging in again: {e:?}"),
+            Err(_) => return Err(Error::Timedout.into()),
+        }
     }
+    // do_auth_flow enforces the timeout itself, so it always stops its redirect listener.
+    Ok(do_auth_flow(params).await?)
 }
 
 /// Time left before the driver's timeout for this callback, or the default if it set none.
@@ -421,10 +424,9 @@ pub async fn do_refresh(params: CallbackContext) -> Result<IdpServerResponse, Er
 
     // This function will never be called without a refresh token (to be checked in the driver function),
     // but we return an error to be explicit about the fact that we expect a refresh token.
+    let sent_refresh_token = params.refresh_token.ok_or(Error::NoRefreshToken)?;
     let token_response = client
-        .exchange_refresh_token(&RefreshToken::new(
-            params.refresh_token.ok_or(Error::NoRefreshToken)?,
-        ))
+        .exchange_refresh_token(&RefreshToken::new(sent_refresh_token.clone()))
         .map_err(Error::CodeExchange)?
         .request_async(&async_http_client)
         .await
@@ -448,11 +450,14 @@ pub async fn do_refresh(params: CallbackContext) -> Result<IdpServerResponse, Er
             Error::Other(format!("OpenID Connect: code exchange failed: {msg}"))
         })?;
 
-    // Extract the auth and refresh tokens, and the expiration duration in seconds
+    // Extract the auth and refresh tokens, and the expiration duration in seconds. Keep the
+    // refresh token we sent when the IdP doesn't send a new one, since the driver replaces its
+    // cached refresh token with ours.
     let access_token = token_response.access_token().secret().to_string();
     let refresh_token = token_response
         .refresh_token()
-        .map(|t| t.secret().to_string());
+        .map(|t| t.secret().to_string())
+        .or(Some(sent_refresh_token));
     let expires = token_response.expires_in();
 
     Ok(IdpServerResponse::builder()
