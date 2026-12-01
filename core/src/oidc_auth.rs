@@ -9,12 +9,18 @@ use openidconnect::{
 use reqwest::{Client, redirect};
 use rfc8252_http_server::{OidcResponseParams, start};
 use std::{collections::HashSet, future::Future, pin::Pin, time::Instant};
-use tokio::time::{self, Duration};
+use tokio::{
+    sync::{Mutex, mpsc},
+    time::{self, Duration},
+};
 
 const DEFAULT_REDIRECT_URI: &str = "http://localhost:27097/redirect";
 const DEFAULT_SLEEP_DURATION: Duration = Duration::from_secs(5 * 60); // from_mins is unstable, so we use from_secs with a multiplication. The multiplication is performed at compile time, anyway
 const OFFLINE_ACCESS_SCOPE: &str = "offline_access";
 const OPENID_SCOPE: &str = "openid";
+
+// The browser login's redirect listener binds a fixed port, so only one login can run at a time.
+static BROWSER_LOGIN: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug)]
 pub enum Error {
@@ -128,21 +134,22 @@ impl<'c> AsyncHttpClient<'c> for ReqwestAsyncClient {
 /// Returns [`mongodb::error::Error`] if the flow times out or the underlying
 /// [`do_refresh`] or [`do_auth_flow`] call fails.
 pub async fn oidc_call_back(params: CallbackContext) -> mongodb::error::Result<IdpServerResponse> {
-    let sleep_duration = params
-        .timeout
-        // turn the supplied timeout Instant into a Duration from now
-        .map_or(DEFAULT_SLEEP_DURATION, |x| x - Instant::now());
-
     // If there is a refresh token, we refresh, otherwise we do not
     if params.refresh_token.is_some() {
-        Ok(time::timeout(sleep_duration, do_refresh(params))
+        Ok(time::timeout(time_left(&params), do_refresh(params))
             .await
             .map_err(|_| Error::Timedout)??)
     } else {
-        Ok(time::timeout(sleep_duration, do_auth_flow(params))
-            .await
-            .map_err(|_| Error::Timedout)??)
+        // do_auth_flow enforces the timeout itself, so it always stops its redirect listener.
+        Ok(do_auth_flow(params).await?)
     }
+}
+
+/// Time left before the driver's timeout for this callback, or the default if it set none.
+fn time_left(params: &CallbackContext) -> Duration {
+    params.timeout.map_or(DEFAULT_SLEEP_DURATION, |t| {
+        t.saturating_duration_since(Instant::now())
+    })
 }
 
 pub(crate) fn build_scopes(
@@ -187,6 +194,7 @@ pub(crate) fn build_scopes(
 }
 
 pub async fn do_auth_flow(params: CallbackContext) -> Result<IdpServerResponse, Error> {
+    let deadline = time::Instant::now() + time_left(&params);
     let idp_info = params.idp_info.ok_or(Error::NoIdpServerInfo)?;
     let client_id = idp_info
         .client_id
@@ -200,10 +208,38 @@ pub async fn do_auth_flow(params: CallbackContext) -> Result<IdpServerResponse, 
         ));
     }
     let async_http_client = async_http_client().map_err(Error::ClientBuild)?;
-    let (server, mut oidc_params_channel) = start().await;
 
+    // Wait for any other browser login, but no longer than the driver allows this one.
+    let _browser_login = time::timeout_at(deadline, BROWSER_LOGIN.lock())
+        .await
+        .map_err(|_| Error::Timedout)?;
+    let (server, oidc_params_channel) = start().await;
+    let login = browser_login(
+        &idp_info,
+        client_id,
+        issuer_uri,
+        &async_http_client,
+        oidc_params_channel,
+    );
+    let result = time::timeout_at(deadline, login)
+        .await
+        .unwrap_or(Err(Error::Timedout));
+    // Stop the listener on every path, errors and timeouts included, so the next login can bind
+    // its port.
+    server.stop(true).await;
+    result
+}
+
+/// The part of [`do_auth_flow`] that runs while its redirect listener is up.
+async fn browser_login(
+    idp_info: &mongodb::options::oidc::IdpServerInfo,
+    client_id: String,
+    issuer_uri: IssuerUrl,
+    async_http_client: &ReqwestAsyncClient,
+    mut oidc_params_channel: mpsc::Receiver<std::result::Result<OidcResponseParams, String>>,
+) -> Result<IdpServerResponse, Error> {
     // Use OpenID Connect Discovery to fetch the provider metadata.
-    let provider_metadata = CoreProviderMetadata::discover_async(issuer_uri, &async_http_client)
+    let provider_metadata = CoreProviderMetadata::discover_async(issuer_uri, async_http_client)
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
 
@@ -234,7 +270,7 @@ pub async fn do_auth_flow(params: CallbackContext) -> Result<IdpServerResponse, 
         Nonce::new_random,
     );
 
-    for scope in build_scopes(&idp_info, &provider_metadata) {
+    for scope in build_scopes(idp_info, &provider_metadata) {
         // There does not seem to be a way to do intersection without cloning the scope
         auth_url = auth_url.add_scope(scope);
     }
@@ -276,7 +312,7 @@ pub async fn do_auth_flow(params: CallbackContext) -> Result<IdpServerResponse, 
         .set_pkce_verifier(pkce_verifier);
 
     let token_response = token_request
-        .request_async(&async_http_client)
+        .request_async(async_http_client)
         .await
         .map_err(|e| {
             let msg = match e {
@@ -304,8 +340,6 @@ pub async fn do_auth_flow(params: CallbackContext) -> Result<IdpServerResponse, 
         .refresh_token()
         .map(|t| t.secret().to_string());
     let expires = token_response.expires_in();
-
-    server.stop(true).await;
 
     Ok(IdpServerResponse::builder()
         .access_token(access_token)
