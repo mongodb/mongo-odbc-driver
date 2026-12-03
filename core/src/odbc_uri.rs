@@ -1,5 +1,5 @@
 use crate::err::{Error, Result};
-use crate::oidc_auth::OidcIdentity;
+use crate::oidc_auth::{OidcIdentity, SharedLogin};
 use bson::Bson;
 use constants::{DEFAULT_APP_NAME, DRIVER_SHORT_NAME};
 use lazy_static::lazy_static;
@@ -89,8 +89,8 @@ static WINDOWS_RESOLVER_CONFIG: OnceCell<bool> = OnceCell::new();
 pub struct UserOptions {
     pub client_options: ClientOptions,
     pub uuid_representation: Option<UuidRepresentation>,
-    /// Whose shared login an OIDC human flow connection uses.
-    pub oidc_identity: Option<OidcIdentity>,
+    /// The shared login an OIDC human flow connection uses.
+    pub oidc_login: Option<SharedLogin>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -336,8 +336,8 @@ impl ODBCUri {
         server: Option<&str>,
         source: Option<&str>,
         srv_host: Option<&str>,
-    ) -> Result<Option<OidcIdentity>> {
-        let mut oidc_identity = None;
+    ) -> Result<Option<SharedLogin>> {
+        let mut oidc_login = None;
         // Merge or create credentials based on attributes vs URI (non-destructive lookup)
         if let Some(creds) = opts.credential.as_mut() {
             // user name set as attribute should supercede mongo uri
@@ -408,8 +408,9 @@ impl ODBCUri {
                     .as_ref()
                     .and_then(|x| if x.is_empty() { None } else { Some(x.clone()) });
                 let identity = OidcIdentity::new(hosts, cred.username.clone());
-                cred.oidc_callback = crate::oidc_auth::human_callback_for(&identity);
-                oidc_identity = Some(identity);
+                let (callback, login) = crate::oidc_auth::human_callback_for(identity);
+                cred.oidc_callback = callback;
+                oidc_login = Some(login);
                 // Clients sharing a login authenticate under the callback's lock. A background
                 // pool fill could hold it on a runtime nobody is driving, blocking the others.
                 if opts.min_pool_size.take().is_some_and(|n| n > 0) {
@@ -423,7 +424,7 @@ impl ODBCUri {
             _ => {}
         }
 
-        Ok(oidc_identity)
+        Ok(oidc_login)
     }
 
     // try_into_client_options converts this ODBCUri to a mongo_uri String. It will
@@ -577,7 +578,7 @@ impl ODBCUri {
         };
 
         // Finalize primary client options
-        let oidc_identity = self.finalize_client_options(
+        let oidc_login = self.finalize_client_options(
             &mut client_options,
             server.as_deref(),
             source,
@@ -587,7 +588,7 @@ impl ODBCUri {
         Ok(UserOptions {
             client_options,
             uuid_representation,
-            oidc_identity,
+            oidc_login,
         })
     }
 
@@ -608,12 +609,12 @@ impl ODBCUri {
             Some(Credential::builder().username(user).password(pwd).build());
 
         // Finalize primary client options (server override, app/driver info, mechanism tweaks)
-        let oidc_identity =
+        let oidc_login =
             self.finalize_client_options(&mut client_options, Some(server.as_str()), None, None)?;
         Ok(UserOptions {
             client_options,
             uuid_representation: None,
-            oidc_identity,
+            oidc_login,
         })
     }
 
@@ -1160,7 +1161,7 @@ mod unit {
                 ))
                 .await
                 .unwrap()
-                .oidc_identity
+                .oidc_login
             };
             let a = identity("A.example.com,b.example.com:27017").await;
             assert!(a.is_some());
@@ -1176,7 +1177,7 @@ mod unit {
             )
             .await
             .unwrap();
-            assert_eq!(None, opts.oidc_identity);
+            assert_eq!(None, opts.oidc_login);
         }
 
         #[tokio::test(flavor = "current_thread")]

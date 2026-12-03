@@ -13,7 +13,10 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     future::Future,
     pin::Pin,
-    sync::{LazyLock, PoisonError},
+    sync::{
+        LazyLock, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 use tokio::{
@@ -32,8 +35,9 @@ static BROWSER_LOGIN: Mutex<()> = Mutex::const_new(());
 // The driver keeps OIDC tokens in the Callback it authenticates with, so every Client for an
 // identity gets a clone of the same Callback. Otherwise each new Client would log in through the
 // browser again.
-static LOGINS: LazyLock<std::sync::Mutex<HashMap<OidcIdentity, Callback>>> =
+static LOGINS: LazyLock<std::sync::Mutex<HashMap<OidcIdentity, (u64, Callback)>>> =
     LazyLock::new(Default::default);
+static NEXT_LOGIN_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Who a shared OIDC login belongs to: it's only reused for the same cluster and user.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -54,23 +58,34 @@ impl OidcIdentity {
     }
 }
 
-/// Returns the human flow callback that every Client for `identity` shares.
-pub(crate) fn human_callback_for(identity: &OidcIdentity) -> Callback {
-    LOGINS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(identity.clone())
-        .or_insert_with(|| Callback::human(|c| async move { oidc_call_back(c).await }.boxed()))
-        .clone()
+/// The shared login a Client got.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedLogin {
+    identity: OidcIdentity,
+    // Tells it apart from a login shared after this one was forgotten.
+    id: u64,
 }
 
-/// Stops sharing `identity`'s login, so its next Client logs in again. Clients already using the
-/// login keep it.
-pub(crate) fn forget_login(identity: &OidcIdentity) {
-    LOGINS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(identity);
+/// Returns the human flow callback that every Client for `identity` shares, and which login it is.
+pub(crate) fn human_callback_for(identity: OidcIdentity) -> (Callback, SharedLogin) {
+    let mut logins = LOGINS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (id, callback) = logins.entry(identity.clone()).or_insert_with(|| {
+        let callback = Callback::human(|c| async move { oidc_call_back(c).await }.boxed());
+        (NEXT_LOGIN_ID.fetch_add(1, Ordering::Relaxed), callback)
+    });
+    (callback.clone(), SharedLogin { identity, id: *id })
+}
+
+/// Stops sharing `login`, so the next Client for its identity logs in again. Clients already using
+/// it keep it, and a newer login for the identity stays shared.
+pub(crate) fn forget_login(login: &SharedLogin) {
+    let mut logins = LOGINS.lock().unwrap_or_else(PoisonError::into_inner);
+    if logins
+        .get(&login.identity)
+        .is_some_and(|(id, _)| *id == login.id)
+    {
+        logins.remove(&login.identity);
+    }
 }
 
 #[derive(Debug)]
@@ -587,13 +602,16 @@ mod tests {
     }
 
     #[test]
-    fn forget_login_stops_sharing_a_login() {
+    fn forget_login_only_forgets_its_own_login() {
         let id = identity(&["forget.example.com:27017"], Some("u"));
-        let logins = || LOGINS.lock().unwrap().contains_key(&id);
-        human_callback_for(&id);
-        assert!(logins());
-        forget_login(&id);
-        assert!(!logins());
+        let shared = || LOGINS.lock().unwrap().get(&id).map(|(n, _)| *n);
+        let (_, old) = human_callback_for(id.clone());
+        forget_login(&old);
+        assert_eq!(None, shared());
+        let (_, new) = human_callback_for(id.clone());
+        // A connection that used the old login fails after the new one is shared.
+        forget_login(&old);
+        assert_eq!(Some(new.id), shared());
     }
 
     #[tokio::test]

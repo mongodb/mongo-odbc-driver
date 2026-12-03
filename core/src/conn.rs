@@ -64,7 +64,7 @@ impl MongoConnection {
         let UserOptions {
             client_options,
             uuid_representation,
-            oidc_identity,
+            oidc_login,
         } = user_options;
 
         let client = {
@@ -86,9 +86,9 @@ impl MongoConnection {
         if let Err(e) = connection.validate(current_db, type_mode, max_string_length) {
             // Don't hand a login the server rejected to the next connection.
             if e.is_rejected_login()
-                && let Some(identity) = &oidc_identity
+                && let Some(login) = &oidc_login
             {
-                crate::oidc_auth::forget_login(identity);
+                crate::oidc_auth::forget_login(login);
             }
             // The caller never gets this connection, so close its Client.
             let _ = connection.shutdown();
