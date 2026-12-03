@@ -191,7 +191,8 @@ pub async fn oidc_call_back(params: CallbackContext) -> mongodb::error::Result<I
             Ok(Ok(response)) => return Ok(response),
             // The refresh token expired or was revoked. The driver would keep sending it and fail
             // every connection, so log in through the browser with the time that's left.
-            Ok(Err(e)) => log::warn!("OIDC refresh failed, logging in again: {e:?}"),
+            // Not logging the error: it can include the token response.
+            Ok(Err(_)) => log::warn!("OIDC refresh failed, logging in through the browser again"),
             Err(_) => return Err(Error::Timedout.into()),
         }
     }
