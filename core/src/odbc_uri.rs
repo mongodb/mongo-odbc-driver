@@ -370,11 +370,11 @@ impl ODBCUri {
                 .flatten()
                 .fold(DEFAULT_APP_NAME.to_string(), |acc, x| format!("{acc}|{x}"))
         };
-        // Log the full app name so the client (e.g. powerbi-connector+<version>) is visible in driver logs.
-        log::info!("Connecting with app name: {app_name}");
-        let driver_name = self.handle_driver_info();
+
+        log::debug!("Connecting with app name: {app_name}");
         opts.app_name = Some(app_name);
-        opts.driver_info = Some(driver_name);
+
+        opts.driver_info = Some(DriverInfo::builder().name(DRIVER_SHORT_NAME).build());
 
         // Post-process credentials based on mechanism
         match opts.credential.as_ref().unwrap().mechanism.as_ref() {
@@ -584,19 +584,6 @@ impl ODBCUri {
             client_options,
             uuid_representation: None,
         })
-    }
-
-    // handle_driver_info sets the driver name correctly for telemetry purposes.
-    // In all instances, it will append "mongodb-odbc" to the driver name. If
-    // the APPNAME ODBC URI property is provided and contains "powerbi-connector",
-    // it will also append "powerbi-connector"
-    // APPNAME.contains("powerbi-connector") -> "mongodb-odbc|powerbi-connector"
-    // !APPNAME.contains("powerbi-connector") -> "mongodb-odbc"
-    // this will materialize in telemetry as "mongo-rust-driver|mongodb-odbc|powerbi-connector"
-    fn handle_driver_info(&self) -> DriverInfo {
-        let driver_info = DriverInfo::builder();
-        let driver_name = DRIVER_SHORT_NAME.to_string();
-        driver_info.name(driver_name).build()
     }
 }
 
@@ -1493,23 +1480,6 @@ mod unit {
                 "USER=foo;PWD=bar;URI=mongodb://localhost:27017/?appName=foo;APPNAME=powerbi-connector+1.0.0"
                     .to_string(),
             )
-                .unwrap()
-                .try_into_client_options()
-                .await
-                .unwrap();
-
-            assert_eq!(
-                format!("{DRIVER_SHORT_NAME}",),
-                uri_opts.client_options.driver_info.unwrap().name
-            );
-        }
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn driver_info_with_no_powerbi_provided() {
-            use constants::DRIVER_SHORT_NAME;
-            let uri_opts = ODBCUri::new(
-                "USER=foo;PWD=bar;URI=mongodb://localhost:27017/?appName=foo;".to_string(),
-            )
             .unwrap()
             .try_into_client_options()
             .await
@@ -1533,6 +1503,25 @@ mod unit {
             assert_eq!(
                 DRIVER_SHORT_NAME,
                 uri_opts.client_options.driver_info.unwrap().name
+            );
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn powerbi_app_name_builds_valid_client() {
+            let uri_opts = ODBCUri::new(
+                "USER=foo;PWD=bar;URI=mongodb://localhost:27017/?appName=foo;APPNAME=powerbi-connector+1.0.0"
+                    .to_string(),
+            )
+            .unwrap()
+            .try_into_client_options()
+            .await
+            .unwrap();
+
+            let result = mongodb::Client::with_options(uri_opts.client_options);
+            assert!(
+                result.is_ok(),
+                "expected client to build, got: {:?}",
+                result.err()
             );
         }
     }
