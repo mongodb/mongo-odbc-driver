@@ -117,6 +117,25 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether the server rejected the connection's login.
+    pub(crate) fn is_rejected_login(&self) -> bool {
+        match self {
+            Error::CollectionCursorUpdate(e)
+            | Error::DatabaseVersionRetreival(e)
+            | Error::InvalidClientOptions(e)
+            | Error::MongoParseConnectionString(e)
+            | Error::QueryCursorUpdate(e)
+            | Error::QueryExecutionFailed(e)
+            | Error::SchemaCatalogGenerationFailed(e)
+            | Error::SchemaCatalogResultFailed(e)
+            | Error::BuildInfoCmdExecutionFailed(e)
+            | Error::SqlInterfaceStatusReadFailed(e) => {
+                matches!(e.kind.as_ref(), ErrorKind::Authentication { .. })
+            }
+            _ => false,
+        }
+    }
+
     pub fn get_sql_state(&self) -> OdbcState<'_> {
         match self {
             Error::CollectionCursorUpdate(err)

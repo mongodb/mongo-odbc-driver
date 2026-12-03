@@ -67,24 +67,12 @@ impl MongoConnection {
             oidc_identity,
         } = user_options;
 
-        // A connection's OIDC login may be why it failed, so don't hand that to the next connection.
-        let forget_login = || {
-            if let Some(identity) = &oidc_identity {
-                crate::oidc_auth::forget_login(identity);
-            }
-        };
-
         let client = {
             // the Client Topology uses tokio::spawn, so we need a guard here.
             let _guard = runtime.enter();
-            runtime.block_on(async { Client::with_options(client_options) })
-        };
-        let client = match client {
-            Ok(client) => client,
-            Err(e) => {
-                forget_login();
-                return Err(Error::InvalidClientOptions(e));
-            }
+            runtime
+                .block_on(async { Client::with_options(client_options) })
+                .map_err(Error::InvalidClientOptions)?
         };
 
         let mut connection = MongoConnection {
@@ -96,8 +84,13 @@ impl MongoConnection {
             cluster_type: MongoClusterType::UnknownTarget,
         };
         if let Err(e) = connection.validate(current_db, type_mode, max_string_length) {
+            // Don't hand a login the server rejected to the next connection.
+            if e.is_rejected_login()
+                && let Some(identity) = &oidc_identity
+            {
+                crate::oidc_auth::forget_login(identity);
+            }
             // The caller never gets this connection, so close its Client.
-            forget_login();
             let _ = connection.shutdown();
             return Err(e);
         }
