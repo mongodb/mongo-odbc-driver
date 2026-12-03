@@ -34,8 +34,6 @@ pub const LOGLEVEL: &str = "loglevel";
 pub const SIMPLE_TYPES_ONLY: &str = "simple_types_only";
 pub const ENABLE_MAX_STRING_LENGTH: &str = "enable_max_string_length";
 
-const POWERBI_CONNECTOR: &str = "powerbi-connector";
-
 const URI_KWS: &[&str] = &[URI];
 const USER_KWS: &[&str] = &[UID, USER];
 const PWD_KWS: &[&str] = &[PASSWORD, PWD];
@@ -367,15 +365,15 @@ impl ODBCUri {
         let app_name = {
             let odbc_app = self.get_attribute(&[APPNAME]).cloned();
             let mongo_app = opts.app_name.take();
-            Some(
-                vec![odbc_app, mongo_app]
-                    .into_iter()
-                    .flatten()
-                    .fold(DEFAULT_APP_NAME.to_string(), |acc, x| format!("{acc}|{x}")),
-            )
+            vec![odbc_app, mongo_app]
+                .into_iter()
+                .flatten()
+                .fold(DEFAULT_APP_NAME.to_string(), |acc, x| format!("{acc}|{x}"))
         };
-        let driver_name = self.handle_driver_info(app_name.as_ref().unwrap());
-        opts.app_name = app_name;
+        // Log the full app name so the client (e.g. powerbi-connector+<version>) is visible in driver logs.
+        log::info!("Connecting with app name: {app_name}");
+        let driver_name = self.handle_driver_info();
+        opts.app_name = Some(app_name);
         opts.driver_info = Some(driver_name);
 
         // Post-process credentials based on mechanism
@@ -595,44 +593,10 @@ impl ODBCUri {
     // APPNAME.contains("powerbi-connector") -> "mongodb-odbc|powerbi-connector"
     // !APPNAME.contains("powerbi-connector") -> "mongodb-odbc"
     // this will materialize in telemetry as "mongo-rust-driver|mongodb-odbc|powerbi-connector"
-    fn handle_driver_info(&self, app_name: &'_ str) -> DriverInfo {
+    fn handle_driver_info(&self) -> DriverInfo {
         let driver_info = DriverInfo::builder();
-        let driver_name = if app_name.contains(POWERBI_CONNECTOR) {
-            format!("{DRIVER_SHORT_NAME}|{POWERBI_CONNECTOR}")
-        } else {
-            DRIVER_SHORT_NAME.to_string()
-        };
+        let driver_name = DRIVER_SHORT_NAME.to_string();
         driver_info.name(driver_name).build()
-    }
-
-    // handle_app_name sets the appname correctly for telemetry purposes.
-    // In all instances, it will set the base appname as "mongo-odbc+<version>"
-    // If the APPNAME ODBC URI parameter is set and contains "powerbi-connector",
-    // it will include the APPNAME supplied, i.e. "mongodb-odbc+<version>|powerbi_connector+<version>"
-    // If an appName is included in the MongoDB URI, it will append that, i.e.
-    // "mongodb-odbc+<version>|powerbi_connector+<version>|<appName>"
-    // or "mongodb-odbc+<version>|<appName>" if no ODBC URI APPNAME is specified but there
-    // is one specified in the MongoDB URI.
-    fn handle_app_name(&mut self, app_name: Option<String>) -> Option<String> {
-        if let Some(ref app_name) = app_name {
-            log::info!("Connecting with : {app_name}");
-        }
-        Some(
-            vec![
-                Some(DEFAULT_APP_NAME.to_string()),
-                self.remove(&[APPNAME]),
-                app_name,
-            ]
-            .into_iter()
-            .flatten()
-            .fold(String::new(), |acc, x| {
-                if acc.is_empty() {
-                    x
-                } else {
-                    format!("{acc}|{x}")
-                }
-            }),
-        )
     }
 }
 
@@ -1523,7 +1487,7 @@ mod unit {
         }
 
         #[tokio::test(flavor = "current_thread")]
-        async fn driver_info_with_powerbi_provided() {
+        async fn driver_info_with_powerbi_provided_does_not_append_powerbi_to_driver_name() {
             use constants::DRIVER_SHORT_NAME;
             let uri_opts = ODBCUri::new(
                 "USER=foo;PWD=bar;URI=mongodb://localhost:27017/?appName=foo;APPNAME=powerbi-connector+1.0.0"
@@ -1535,7 +1499,7 @@ mod unit {
                 .unwrap();
 
             assert_eq!(
-                format!("{DRIVER_SHORT_NAME}|powerbi-connector",),
+                format!("{DRIVER_SHORT_NAME}",),
                 uri_opts.client_options.driver_info.unwrap().name
             );
         }
