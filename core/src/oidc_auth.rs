@@ -1,4 +1,5 @@
-use mongodb::options::oidc::{CallbackContext, IdpServerResponse};
+use futures::future::FutureExt;
+use mongodb::options::oidc::{Callback, CallbackContext, IdpServerResponse};
 use openidconnect::{
     AsyncHttpClient, AuthorizationCode, ClientId, ConfigurationError, CsrfToken, HttpClientError,
     HttpResponse, IssuerUrl, Nonce, OAuth2TokenResponse, PkceCodeChallenge, RedirectUrl,
@@ -8,13 +9,84 @@ use openidconnect::{
 };
 use reqwest::{Client, redirect};
 use rfc8252_http_server::{OidcResponseParams, start};
-use std::{collections::HashSet, future::Future, pin::Pin, time::Instant};
-use tokio::time::{self, Duration};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    future::Future,
+    pin::Pin,
+    sync::{
+        LazyLock, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+use tokio::{
+    sync::{Mutex, mpsc},
+    time::{self, Duration},
+};
 
 const DEFAULT_REDIRECT_URI: &str = "http://localhost:27097/redirect";
 const DEFAULT_SLEEP_DURATION: Duration = Duration::from_secs(5 * 60); // from_mins is unstable, so we use from_secs with a multiplication. The multiplication is performed at compile time, anyway
 const OFFLINE_ACCESS_SCOPE: &str = "offline_access";
 const OPENID_SCOPE: &str = "openid";
+
+// The browser login's redirect listener binds a fixed port, so only one login can run at a time.
+static BROWSER_LOGIN: Mutex<()> = Mutex::const_new(());
+
+// The driver keeps OIDC tokens in the Callback it authenticates with, so every Client for an
+// identity gets a clone of the same Callback. Otherwise each new Client would log in through the
+// browser again.
+static LOGINS: LazyLock<std::sync::Mutex<HashMap<OidcIdentity, (u64, Callback)>>> =
+    LazyLock::new(Default::default);
+static NEXT_LOGIN_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Who a shared OIDC login belongs to: it's only reused for the same cluster and user.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OidcIdentity {
+    // The cluster's hosts as written in the connection string, or "srv:<host>" for an SRV record,
+    // lowercased. A set, since the same hosts in another order are the same cluster.
+    hosts: BTreeSet<String>,
+    // None when the connection string has no user, like Power BI's empty one.
+    username: Option<String>,
+}
+
+impl OidcIdentity {
+    pub(crate) fn new(hosts: impl IntoIterator<Item = String>, username: Option<String>) -> Self {
+        Self {
+            hosts: hosts.into_iter().map(|h| h.to_lowercase()).collect(),
+            username,
+        }
+    }
+}
+
+/// The shared login a Client got.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedLogin {
+    identity: OidcIdentity,
+    // Tells it apart from a login shared after this one was forgotten.
+    id: u64,
+}
+
+/// Returns the human flow callback that every Client for `identity` shares, and which login it is.
+pub(crate) fn human_callback_for(identity: OidcIdentity) -> (Callback, SharedLogin) {
+    let mut logins = LOGINS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (id, callback) = logins.entry(identity.clone()).or_insert_with(|| {
+        let callback = Callback::human(|c| async move { oidc_call_back(c).await }.boxed());
+        (NEXT_LOGIN_ID.fetch_add(1, Ordering::Relaxed), callback)
+    });
+    (callback.clone(), SharedLogin { identity, id: *id })
+}
+
+/// Stops sharing `login`, so the next Client for its identity logs in again. Clients already using
+/// it keep it, and a newer login for the identity stays shared.
+pub(crate) fn forget_login(login: &SharedLogin) {
+    let mut logins = LOGINS.lock().unwrap_or_else(PoisonError::into_inner);
+    if logins
+        .get(&login.identity)
+        .is_some_and(|(id, _)| *id == login.id)
+    {
+        logins.remove(&login.identity);
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -128,21 +200,26 @@ impl<'c> AsyncHttpClient<'c> for ReqwestAsyncClient {
 /// Returns [`mongodb::error::Error`] if the flow times out or the underlying
 /// [`do_refresh`] or [`do_auth_flow`] call fails.
 pub async fn oidc_call_back(params: CallbackContext) -> mongodb::error::Result<IdpServerResponse> {
-    let sleep_duration = params
-        .timeout
-        // turn the supplied timeout Instant into a Duration from now
-        .map_or(DEFAULT_SLEEP_DURATION, |x| x - Instant::now());
-
     // If there is a refresh token, we refresh, otherwise we do not
     if params.refresh_token.is_some() {
-        Ok(time::timeout(sleep_duration, do_refresh(params))
-            .await
-            .map_err(|_| Error::Timedout)??)
-    } else {
-        Ok(time::timeout(sleep_duration, do_auth_flow(params))
-            .await
-            .map_err(|_| Error::Timedout)??)
+        match time::timeout(time_left(&params), do_refresh(params.clone())).await {
+            Ok(Ok(response)) => return Ok(response),
+            // The refresh token expired or was revoked. The driver would keep sending it and fail
+            // every connection, so log in through the browser with the time that's left.
+            // Not logging the error: it can include the token response.
+            Ok(Err(_)) => log::warn!("OIDC refresh failed, logging in through the browser again"),
+            Err(_) => return Err(Error::Timedout.into()),
+        }
     }
+    // do_auth_flow enforces the timeout itself, so it always stops its redirect listener.
+    Ok(do_auth_flow(params).await?)
+}
+
+/// Time left before the driver's timeout for this callback, or the default if it set none.
+fn time_left(params: &CallbackContext) -> Duration {
+    params.timeout.map_or(DEFAULT_SLEEP_DURATION, |t| {
+        t.saturating_duration_since(Instant::now())
+    })
 }
 
 pub(crate) fn build_scopes(
@@ -187,6 +264,7 @@ pub(crate) fn build_scopes(
 }
 
 pub async fn do_auth_flow(params: CallbackContext) -> Result<IdpServerResponse, Error> {
+    let deadline = time::Instant::now() + time_left(&params);
     let idp_info = params.idp_info.ok_or(Error::NoIdpServerInfo)?;
     let client_id = idp_info
         .client_id
@@ -200,10 +278,38 @@ pub async fn do_auth_flow(params: CallbackContext) -> Result<IdpServerResponse, 
         ));
     }
     let async_http_client = async_http_client().map_err(Error::ClientBuild)?;
-    let (server, mut oidc_params_channel) = start().await;
 
+    // Wait for any other browser login, but no longer than the driver allows this one.
+    let _browser_login = time::timeout_at(deadline, BROWSER_LOGIN.lock())
+        .await
+        .map_err(|_| Error::Timedout)?;
+    let (server, oidc_params_channel) = start().await;
+    let login = browser_login(
+        &idp_info,
+        client_id,
+        issuer_uri,
+        &async_http_client,
+        oidc_params_channel,
+    );
+    let result = time::timeout_at(deadline, login)
+        .await
+        .unwrap_or(Err(Error::Timedout));
+    // Stop the listener on every path, errors and timeouts included, so the next login can bind
+    // its port.
+    server.stop(true).await;
+    result
+}
+
+/// The part of [`do_auth_flow`] that runs while its redirect listener is up.
+async fn browser_login(
+    idp_info: &mongodb::options::oidc::IdpServerInfo,
+    client_id: String,
+    issuer_uri: IssuerUrl,
+    async_http_client: &ReqwestAsyncClient,
+    mut oidc_params_channel: mpsc::Receiver<std::result::Result<OidcResponseParams, String>>,
+) -> Result<IdpServerResponse, Error> {
     // Use OpenID Connect Discovery to fetch the provider metadata.
-    let provider_metadata = CoreProviderMetadata::discover_async(issuer_uri, &async_http_client)
+    let provider_metadata = CoreProviderMetadata::discover_async(issuer_uri, async_http_client)
         .await
         .map_err(|e| Error::Other(e.to_string()))?;
 
@@ -234,7 +340,7 @@ pub async fn do_auth_flow(params: CallbackContext) -> Result<IdpServerResponse, 
         Nonce::new_random,
     );
 
-    for scope in build_scopes(&idp_info, &provider_metadata) {
+    for scope in build_scopes(idp_info, &provider_metadata) {
         // There does not seem to be a way to do intersection without cloning the scope
         auth_url = auth_url.add_scope(scope);
     }
@@ -276,7 +382,7 @@ pub async fn do_auth_flow(params: CallbackContext) -> Result<IdpServerResponse, 
         .set_pkce_verifier(pkce_verifier);
 
     let token_response = token_request
-        .request_async(&async_http_client)
+        .request_async(async_http_client)
         .await
         .map_err(|e| {
             let msg = match e {
@@ -304,8 +410,6 @@ pub async fn do_auth_flow(params: CallbackContext) -> Result<IdpServerResponse, 
         .refresh_token()
         .map(|t| t.secret().to_string());
     let expires = token_response.expires_in();
-
-    server.stop(true).await;
 
     Ok(IdpServerResponse::builder()
         .access_token(access_token)
@@ -345,10 +449,9 @@ pub async fn do_refresh(params: CallbackContext) -> Result<IdpServerResponse, Er
 
     // This function will never be called without a refresh token (to be checked in the driver function),
     // but we return an error to be explicit about the fact that we expect a refresh token.
+    let sent_refresh_token = params.refresh_token.ok_or(Error::NoRefreshToken)?;
     let token_response = client
-        .exchange_refresh_token(&RefreshToken::new(
-            params.refresh_token.ok_or(Error::NoRefreshToken)?,
-        ))
+        .exchange_refresh_token(&RefreshToken::new(sent_refresh_token.clone()))
         .map_err(Error::CodeExchange)?
         .request_async(&async_http_client)
         .await
@@ -372,11 +475,14 @@ pub async fn do_refresh(params: CallbackContext) -> Result<IdpServerResponse, Er
             Error::Other(format!("OpenID Connect: code exchange failed: {msg}"))
         })?;
 
-    // Extract the auth and refresh tokens, and the expiration duration in seconds
+    // Extract the auth and refresh tokens, and the expiration duration in seconds. Keep the
+    // refresh token we sent when the IdP doesn't send a new one, since the driver replaces its
+    // cached refresh token with ours.
     let access_token = token_response.access_token().secret().to_string();
     let refresh_token = token_response
         .refresh_token()
-        .map(|t| t.secret().to_string());
+        .map(|t| t.secret().to_string())
+        .or(Some(sent_refresh_token));
     let expires = token_response.expires_in();
 
     Ok(IdpServerResponse::builder()
@@ -469,6 +575,43 @@ mod tests {
     fn https_auth_url_is_accepted() {
         let u = url::Url::parse("https://example.com/auth").unwrap();
         assert!(validate_auth_url(&u).is_ok());
+    }
+
+    fn identity(hosts: &[&str], username: Option<&str>) -> OidcIdentity {
+        OidcIdentity::new(
+            hosts.iter().map(|h| h.to_string()),
+            username.map(String::from),
+        )
+    }
+
+    #[test]
+    fn identity_ignores_host_order_and_case() {
+        assert_eq!(
+            identity(&["a.example.com:27017", "B.example.com:27017"], Some("u")),
+            identity(&["b.example.com:27017", "A.EXAMPLE.COM:27017"], Some("u")),
+        );
+    }
+
+    #[test]
+    fn identity_differs_by_cluster_and_user() {
+        let base = identity(&["a.example.com:27017"], Some("u"));
+        assert_ne!(base, identity(&["b.example.com:27017"], Some("u")));
+        assert_ne!(base, identity(&["srv:a.example.com"], Some("u")));
+        assert_ne!(base, identity(&["a.example.com:27017"], Some("v")));
+        assert_ne!(base, identity(&["a.example.com:27017"], None));
+    }
+
+    #[test]
+    fn forget_login_only_forgets_its_own_login() {
+        let id = identity(&["forget.example.com:27017"], Some("u"));
+        let shared = || LOGINS.lock().unwrap().get(&id).map(|(n, _)| *n);
+        let (_, old) = human_callback_for(id.clone());
+        forget_login(&old);
+        assert_eq!(None, shared());
+        let (_, new) = human_callback_for(id.clone());
+        // A connection that used the old login fails after the new one is shared.
+        forget_login(&old);
+        assert_eq!(Some(new.id), shared());
     }
 
     #[tokio::test]

@@ -49,7 +49,10 @@ pub unsafe extern "C" fn atlas_sql_test_connection(
                         Some(runtime),
                         None,
                     ) {
-                        Ok(_) => true,
+                        Ok(conn) => {
+                            let _ = conn.shutdown();
+                            true
+                        }
                         Err(e) => {
                             let len = write_string_to_buffer(
                                 &e.to_string(),
