@@ -84,8 +84,9 @@ impl MongoConnection {
             cluster_type: MongoClusterType::UnknownTarget,
         };
         if let Err(e) = connection.validate(current_db, type_mode, max_string_length) {
-            // Don't hand a login the server rejected to the next connection.
-            if e.is_rejected_login()
+            // Don't hand a failed login to the next connection. Other failures keep it, since
+            // forgetting it sends the next connection back to the browser.
+            if e.is_login_failure()
                 && let Some(login) = &oidc_login
             {
                 crate::oidc_auth::forget_login(login);
