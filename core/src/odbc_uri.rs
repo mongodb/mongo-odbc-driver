@@ -1475,9 +1475,9 @@ mod unit {
 
         #[tokio::test(flavor = "current_thread")]
         async fn driver_info_with_powerbi_provided_does_not_append_powerbi_to_driver_name() {
-            use constants::DRIVER_SHORT_NAME;
+            use constants::{DRIVER_METRICS_VERSION, DRIVER_SHORT_NAME};
             let uri_opts = ODBCUri::new(
-                "USER=foo;PWD=bar;URI=mongodb://localhost:27017/?appName=foo;APPNAME=powerbi-connector+1.0.0"
+                "USER=foo;PWD=bar;URI=mongodb://localhost:27017/?appName=foo;APPNAME=powerbi-connector+1.2.2"
                     .to_string(),
             )
             .unwrap()
@@ -1488,6 +1488,16 @@ mod unit {
             assert_eq!(
                 DRIVER_SHORT_NAME,
                 uri_opts.client_options.driver_info.unwrap().name
+            );
+
+            /* Validate that app name still includes the application (powerbi), and app name
+            even though it is not appended to the driver name */
+            assert_eq!(
+                format!(
+                    "mongodb-odbc+{}|powerbi-connector+1.2.2|foo",
+                    *DRIVER_METRICS_VERSION
+                ),
+                uri_opts.client_options.app_name.unwrap()
             );
         }
 
