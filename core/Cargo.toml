@@ -53,9 +53,6 @@ windows = { version = "0", features = [
     "Win32_System_Search",
 ] }
 
-[features]
-garbage_collect = []
-
 [lib]
 name = "mongo_odbc_core"
 crate-type = ["cdylib", "lib"]

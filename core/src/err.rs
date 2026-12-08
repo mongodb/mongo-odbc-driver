@@ -117,6 +117,59 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether logging in failed: the server rejected the login, or the OIDC callback couldn't
+    /// get a token. The driver logs in whenever it opens a connection, so this checks the
+    /// wrapped driver error rather than which step failed.
+    pub(crate) fn is_login_failure(&self) -> bool {
+        self.driver_error().is_some_and(|e| {
+            matches!(e.kind.as_ref(), ErrorKind::Authentication { .. })
+                || e.get_custom::<crate::oidc_auth::Error>().is_some()
+        })
+    }
+
+    /// The driver error this wraps, if any.
+    fn driver_error(&self) -> Option<&mongodb::error::Error> {
+        // No `_` arm, so a new variant that wraps a driver error can't be missed.
+        match self {
+            Error::CollectionCursorUpdate(e)
+            | Error::DatabaseVersionRetreival(e)
+            | Error::InvalidClientOptions(e)
+            | Error::MongoParseConnectionString(e)
+            | Error::QueryCursorUpdate(e)
+            | Error::QueryExecutionFailed(e)
+            | Error::SchemaCatalogGenerationFailed(e)
+            | Error::SchemaCatalogResultFailed(e)
+            | Error::BuildInfoCmdExecutionFailed(e)
+            | Error::SqlInterfaceStatusReadFailed(e) => Some(e),
+            Error::ColIndexOutOfBounds(_)
+            | Error::CollectionDeserialization(_, _)
+            | Error::DatabaseVersionDeserialization(_)
+            | Error::InvalidCursorState
+            | Error::InvalidResultSetJsonSchema(_)
+            | Error::InvalidUriFormat(_)
+            | Error::MissingFieldBsonType(_)
+            | Error::NoDatabase
+            | Error::QueryCancelled
+            | Error::QueryDeserialization(_)
+            | Error::UnknownColumn(_)
+            | Error::MetadataAccess(_, _)
+            | Error::ValueAccess(_, _)
+            | Error::MissingConnection(_)
+            | Error::UnsupportedClusterConfiguration(_)
+            | Error::UnsupportedOperation(_)
+            | Error::StatementNotExecuted
+            | Error::MongoSQLCommandFailed(_, _)
+            | Error::EmptyAppName
+            | Error::TranslationPipelineNotArray
+            | Error::TranslationPipelineArrayContainsNonDocument
+            | Error::MultipleSchemaDocumentsReturned(_)
+            | Error::LibraryPathError(_)
+            | Error::SqlInterfaceUnavailable
+            | Error::SqlInterfaceDisabled
+            | Error::SqlInterfaceStatusInvalid => None,
+        }
+    }
+
     pub fn get_sql_state(&self) -> OdbcState<'_> {
         match self {
             Error::CollectionCursorUpdate(err)
@@ -214,5 +267,23 @@ impl Error {
             | Error::SqlInterfaceStatusInvalid
             | Error::MetadataAccess(_, _) => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn oidc_callback_failure_is_login_failure() {
+        let e = mongodb::error::Error::custom(crate::oidc_auth::Error::Timedout);
+        assert!(Error::SqlInterfaceStatusReadFailed(e).is_login_failure());
+    }
+
+    #[test]
+    fn other_failures_are_not_login_failures() {
+        let io = std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out");
+        assert!(!Error::QueryExecutionFailed(io.into()).is_login_failure());
+        assert!(!Error::SqlInterfaceDisabled.is_login_failure());
     }
 }
