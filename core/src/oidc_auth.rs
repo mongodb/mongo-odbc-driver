@@ -35,9 +35,16 @@ static BROWSER_LOGIN: Mutex<()> = Mutex::const_new(());
 // The driver keeps OIDC tokens in the Callback it authenticates with, so every Client for an
 // identity gets a clone of the same Callback. Otherwise each new Client would log in through the
 // browser again.
-static LOGINS: LazyLock<std::sync::Mutex<HashMap<OidcIdentity, (u64, Callback)>>> =
+static LOGINS: LazyLock<std::sync::Mutex<HashMap<OidcIdentity, Login>>> =
     LazyLock::new(Default::default);
 static NEXT_LOGIN_ID: AtomicU64 = AtomicU64::new(0);
+
+/// The login every Client for an identity shares.
+struct Login {
+    // Tells it apart from a login shared after this one was forgotten.
+    id: u64,
+    callback: Callback,
+}
 
 /// Who a shared OIDC login belongs to: it's only reused for the same cluster and user.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -69,11 +76,12 @@ pub struct SharedLogin {
 /// Returns the human flow callback that every Client for `identity` shares, and which login it is.
 pub(crate) fn human_callback_for(identity: OidcIdentity) -> (Callback, SharedLogin) {
     let mut logins = LOGINS.lock().unwrap_or_else(PoisonError::into_inner);
-    let (id, callback) = logins.entry(identity.clone()).or_insert_with(|| {
-        let callback = Callback::human(|c| async move { oidc_call_back(c).await }.boxed());
-        (NEXT_LOGIN_ID.fetch_add(1, Ordering::Relaxed), callback)
+    let login = logins.entry(identity.clone()).or_insert_with(|| Login {
+        id: NEXT_LOGIN_ID.fetch_add(1, Ordering::Relaxed),
+        callback: Callback::human(|c| async move { oidc_call_back(c).await }.boxed()),
     });
-    (callback.clone(), SharedLogin { identity, id: *id })
+    let id = login.id;
+    (login.callback.clone(), SharedLogin { identity, id })
 }
 
 /// Stops sharing `login`, so the next Client for its identity logs in again. Clients already using
@@ -82,7 +90,7 @@ pub(crate) fn forget_login(login: &SharedLogin) {
     let mut logins = LOGINS.lock().unwrap_or_else(PoisonError::into_inner);
     if logins
         .get(&login.identity)
-        .is_some_and(|(id, _)| *id == login.id)
+        .is_some_and(|shared| shared.id == login.id)
     {
         logins.remove(&login.identity);
     }
@@ -604,7 +612,7 @@ mod tests {
     #[test]
     fn forget_login_only_forgets_its_own_login() {
         let id = identity(&["forget.example.com:27017"], Some("u"));
-        let shared = || LOGINS.lock().unwrap().get(&id).map(|(n, _)| *n);
+        let shared = || LOGINS.lock().unwrap().get(&id).map(|l| l.id);
         let (_, old) = human_callback_for(id.clone());
         forget_login(&old);
         assert_eq!(None, shared());
